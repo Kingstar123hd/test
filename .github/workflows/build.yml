@@ -1,0 +1,69 @@
+name: Build Last Time
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Test the date math
+        run: |
+          swiftc Shared/DueStatus.swift Shared/WidgetFeed.swift Tests/main.swift -o "$RUNNER_TEMP/tests"
+          "$RUNNER_TEMP/tests"
+
+      - name: Build for the simulator
+        run: |
+          mkdir -p out
+          xcodebuild -project LastTime.xcodeproj -scheme LastTime -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO build > out/simulator.log 2>&1 \
+            || { grep -E "error:" out/simulator.log | sort -u; exit 1; }
+          grep -E "warning:.*\.swift|\.swift.*warning:" out/simulator.log | sort -u || true
+
+      - name: Take screenshots
+        continue-on-error: true
+        run: |
+          UDID=$(xcrun simctl list devices available --json | python3 -c "
+          import json, sys
+          found = json.load(sys.stdin)['devices']
+          print(next(d['udid'] for name in sorted(found, reverse=True) if 'iOS' in name
+                     for d in found[name] if d['name'].startswith('iPhone')))")
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl install "$UDID" build/Build/Products/Debug-iphonesimulator/LastTime.app
+          xcrun simctl launch "$UDID" com.lasttime.app -demo
+          sleep 10
+          xcrun simctl io "$UDID" screenshot out/light.png
+          xcrun simctl ui "$UDID" appearance dark
+          sleep 3
+          xcrun simctl io "$UDID" screenshot out/dark.png
+
+      - name: Build the installable app
+        run: |
+          xcodebuild -project LastTime.xcodeproj -scheme LastTime -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO build > out/device.log 2>&1 \
+            || { grep -E "error:" out/device.log | sort -u; exit 1; }
+          APP=build/Build/Products/Release-iphoneos/LastTime.app
+          # Placeholder signature, so the installer can see the App Group the widget needs.
+          # Sideloadly or AltStore replaces it with yours.
+          sed 's/\$(DEVELOPMENT_TEAM)//' Config/LastTime.entitlements > "$RUNNER_TEMP/app.entitlements"
+          codesign --force --sign - --entitlements "$RUNNER_TEMP/app.entitlements" "$APP/PlugIns/LastTimeWidget.appex"
+          codesign --force --sign - --entitlements "$RUNNER_TEMP/app.entitlements" "$APP"
+          mkdir -p ipa/Payload
+          cp -R "$APP" ipa/Payload/
+          (cd ipa && zip -qry ../out/LastTime.ipa Payload)
+
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: LastTime
+          path: out
